@@ -133,3 +133,40 @@ def test_update_status_safe(safety_monitor):
     result = safety_monitor.update_status()
     assert result in (True, None)
     assert safety_monitor.logger.debug.called
+
+
+@pytest.mark.parametrize(
+    "poll",
+    [
+        pytest.param(None, id="no-poll-data"),
+        pytest.param({}, id="no-issafe"),
+        # right after a reconnect, before the first read succeeds
+        pytest.param({"IsSafe": {"datetime": None, "value": None}}, id="no-read-yet"),
+        pytest.param(
+            {"IsSafe": {"datetime": datetime.now(UTC), "value": "null"}},
+            id="read-failed",
+        ),
+    ],
+)
+def test_update_status_unsafe_without_usable_reading(safety_monitor, poll):
+    safety_monitor._weather_safe = True
+    safety_monitor.device_manager.devices["SafetyMonitor"][
+        "SafeMon"
+    ].poll_latest.return_value = poll
+
+    assert safety_monitor.check_safety_monitor(30) is None
+    assert safety_monitor.update_status() is False
+    assert safety_monitor.weather_safe is False
+
+
+def test_update_status_unsafe_when_stale(safety_monitor):
+    safety_monitor._weather_safe = True
+    safety_monitor.device_manager.devices["SafetyMonitor"][
+        "SafeMon"
+    ].poll_latest.return_value = {
+        "IsSafe": {"datetime": datetime.now(UTC) - timedelta(seconds=60), "value": True}
+    }
+
+    assert safety_monitor.update_status() is False
+    assert safety_monitor.weather_safe is False
+    safety_monitor.logger.report_device_issue.assert_called_once()
