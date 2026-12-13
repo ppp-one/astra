@@ -72,22 +72,28 @@ class SafetyMonitor:
         """Minutes until conditions become safe again."""
         return self._time_to_safe
 
-    def check_safety_monitor(self, max_safe_duration: int):
+    def check_safety_monitor(self, max_safe_duration: int) -> list | None:
         """
         Polls the external SafetyMonitor and database history
         to determine if weather is currently safe.
+
+        Returns the unsafe-history rows ``[(count, last_unsafe_datetime)]``, or
+        None when there is no usable IsSafe reading. The caller treats None as
+        unsafe.
         """
         sm_poll = self.device.poll_latest()
+        reading = (sm_poll or {}).get("IsSafe") or {}
 
-        # Handle case where poll data is unavailable (e.g., during blocking operations)
-        if sm_poll is None or "IsSafe" not in sm_poll:
+        # No usable reading: poll data unavailable (e.g. during blocking
+        # operations), no successful read yet (e.g. right after a reconnect,
+        # when the datetime is still None), or the last read failed ("null").
+        safe = reading.get("value")
+        if reading.get("datetime") is None or safe not in (True, False):
             self.logger.warning("Safety monitor poll data unavailable")
-            return False, 0  # treat as unsafe when data unavailable
+            return None
 
         # staleness check
-        last_update = (
-            datetime.now(UTC) - sm_poll["IsSafe"]["datetime"]
-        ).total_seconds()
+        last_update = (datetime.now(UTC) - reading["datetime"]).total_seconds()
         if 3 < last_update < 30:
             self.logger.warning(f"Safety monitor {last_update}s stale")
         elif last_update > 30:
@@ -96,9 +102,9 @@ class SafetyMonitor:
                 device_name=self.device_name,
                 message=f"Stale data {last_update}s",
             )
-            return False, 0  # treat as unsafe
+            return None
 
-        if sm_poll["IsSafe"]["value"] is False:
+        if safe is False:
             self._weather_safe = False
             if not self._weather_log_warning:
                 self.logger.warning("Weather unsafe from SafetyMonitor")
@@ -253,6 +259,12 @@ class SafetyMonitor:
 
         # External safety history
         weather_unsafe_stats = self.check_safety_monitor(self.max_safe_duration)
+        if weather_unsafe_stats is None:
+            # No usable SafetyMonitor reading: treat the weather as unsafe.
+            self._weather_safe = False
+            self._weather_log_warning = True
+            self.insert_weather_safe_poll()
+            return self._weather_safe
 
         # Internal safety checks
         (
